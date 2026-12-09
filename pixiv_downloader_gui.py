@@ -1,11 +1,13 @@
 import os
 import re
 import time
-import json
 import random
 import threading
-import traceback
-from urllib.parse import quote
+import queue
+import sys
+import tempfile
+from pathlib import Path
+from urllib.parse import quote, urlsplit
 from tkinter import filedialog
 
 import requests
@@ -27,9 +29,22 @@ RETRY_BACKOFF = 1.8
 
 
 def safe_name(s: str, repl="_"):
-    s = re.sub(r"[\\/:*?\"<>|\r\n\t]", repl, s)
-    s = re.sub(r"\\s+", " ", s).strip()
-    return s[:120]
+    s = re.sub(r'[\\/:*?"<>|\x00-\x1f]', repl, s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:120].rstrip(" .")
+
+
+def image_extension(url: str) -> str | None:
+    """Accept only HTTPS originals on the expected Pixiv image host."""
+    try:
+        parts = urlsplit(url)
+        suffix = Path(parts.path).suffix.lower()
+        if (parts.scheme == "https" and parts.netloc.lower() == "i.pximg.net"
+                and suffix in {".jpg", ".jpeg", ".png", ".gif", ".webp"}):
+            return suffix
+    except ValueError:
+        pass
+    return None
 
 
 def default_user_data_dir():
@@ -55,11 +70,13 @@ class PixivDownloaderApp(ctk.CTk):
         self.stop_event = threading.Event()
         self.thread = None
         self.sess = None
+        self.log_messages = queue.SimpleQueue()
+        self.ui_thread = threading.get_ident()
 
         # --- UI state ---
         # Login modes
         self.var_phpsessid = ctk.StringVar(value="")  # 若填写则优先使用
-        self.var_use_profile = ctk.BooleanVar(value=True)
+        self.var_use_profile = ctk.BooleanVar(value=False)
         self.var_user_data_dir = ctk.StringVar(value=default_user_data_dir())
         self.var_profile_dir = ctk.StringVar(value="Default")
 
@@ -79,6 +96,7 @@ class PixivDownloaderApp(ctk.CTk):
         self.var_driver_path = ctk.StringVar(value=os.path.abspath(exe))
 
         self.build_ui()
+        self.after(100, self.flush_logs)
         self.log("准备就绪。优先顺序：PHPSESSID > 使用本机 Chrome 登录态 > 账号密码自动登录")
 
     # ---------------- UI ----------------
@@ -96,7 +114,7 @@ class PixivDownloaderApp(ctk.CTk):
         # Mode 1: PHPSESSID
         ctk.CTkLabel(left, text="方式一：直接使用 PHPSESSID（无需浏览器）").grid(row=row, column=0, sticky="w");
         row += 1
-        ctk.CTkEntry(left, textvariable=self.var_phpsessid, width=320,
+        ctk.CTkEntry(left, textvariable=self.var_phpsessid, width=320, show="*",
                      placeholder_text="粘贴从浏览器获取的 PHPSESSID").grid(row=row, column=0, sticky="w");
         row += 1
         ctk.CTkLabel(left, text="* 在已登录 Pixiv 的浏览器里导出 cookie，找到 PHPSESSID 值粘贴即可").grid(row=row,
@@ -209,29 +227,41 @@ class PixivDownloaderApp(ctk.CTk):
 
     # -------------- Log helpers --------------
     def log(self, msg):
+        if threading.get_ident() != self.ui_thread:
+            self.log_messages.put(msg)
+            return
         self.logbox.insert("end", msg + "\n")
         self.logbox.see("end")
-        self.update_idletasks()
+
+    def flush_logs(self):
+        for _ in range(100):
+            try:
+                msg = self.log_messages.get_nowait()
+            except queue.Empty:
+                break
+            self.log(msg)
+        self.after(100, self.flush_logs)
 
     # -------------- Net helpers --------------
     def backoff_sleep(self, attempt):
         time.sleep((RETRY_BACKOFF ** attempt) + random.uniform(0, 0.4))
 
-    def GET(self, sess: requests.Session, url: str, headers=None, stream=False, timeout=REQ_TIMEOUT):
+    def GET(self, sess: requests.Session, url: str, headers=None, stream=False, timeout=REQ_TIMEOUT, allow_redirects=True):
         for attempt in range(MAX_RETRY):
             try:
-                r = sess.get(url, headers=headers, timeout=timeout, stream=stream)
+                r = sess.get(url, headers=headers, timeout=timeout, stream=stream, allow_redirects=allow_redirects)
                 if r.status_code in (200, 206):
                     return r
                 if r.status_code in (429, 500, 502, 503, 504):
                     self.log(f"服务器 {r.status_code}，退避后重试（{attempt + 1}/{MAX_RETRY}）...")
+                    r.close()
                     self.backoff_sleep(attempt)
                     continue
                 return r
             except requests.exceptions.RequestException as e:
-                self.log(f"请求异常: {e}，正在重试（{attempt + 1}/{MAX_RETRY}）...")
+                self.log(f"请求异常: {type(e).__name__}，正在重试（{attempt + 1}/{MAX_RETRY}）...")
                 self.backoff_sleep(attempt)
-        self.log(f"GET 失败: {url}")
+        self.log("GET 请求失败。")
         return None
 
     # -------------- Ajax helpers --------------
@@ -251,8 +281,8 @@ class PixivDownloaderApp(ctk.CTk):
                 for d in data:
                     if d.get("illustType") == 2:  # 跳过 ugoira
                         continue
-                    _id = str(d.get("id"))
-                    if _id and _id not in out:
+                    _id = str(d.get("id", ""))
+                    if re.fullmatch(r"[0-9]+", _id) and _id not in out:
                         out.append(_id)
                 if not j["body"]["illustManga"].get("next"):
                     break
@@ -288,14 +318,37 @@ class PixivDownloaderApp(ctk.CTk):
         return default
 
     def download_file(self, sess: requests.Session, url: str, out_path: str):
-        os.makedirs(os.path.dirname(out_path), exist_ok=True)
-        r = self.GET(sess, url, headers={"Referer": "https://www.pixiv.net/"}, stream=True)
-        if not r or r.status_code != 200:
+        if not image_extension(url) or self.stop_event.is_set():
             return False
-        with open(out_path, "wb") as f:
-            for chunk in r.iter_content(chunk_size=8192):
-                if chunk: f.write(chunk)
-        return True
+        target = Path(out_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        r = self.GET(sess, url, headers={"Referer": "https://www.pixiv.net/"},
+                     stream=True, allow_redirects=False)
+        if r is None:
+            return False
+        temporary = None
+        try:
+            with r:
+                if r.status_code != 200 or not r.headers.get("Content-Type", "").lower().startswith("image/"):
+                    return False
+                size = 0
+                with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".pixiv-",
+                                                 suffix=".part", delete=False) as f:
+                    temporary = Path(f.name)
+                    for chunk in r.iter_content(chunk_size=8192):
+                        if self.stop_event.is_set():
+                            return False
+                        if chunk:
+                            size += f.write(chunk)
+                if not size or self.stop_event.is_set():
+                    return False
+                temporary.replace(target)
+                return True
+        except (OSError, requests.RequestException):
+            return False
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     # -------------- Sessions --------------
     def session_from_phpsessid(self, phpsessid: str) -> requests.Session:
@@ -321,8 +374,6 @@ class PixivDownloaderApp(ctk.CTk):
         options = Options()
         if not self.var_show_browser.get():
             options.add_argument("--headless=new")
-        options.add_experimental_option("excludeSwitches", ["enable-automation"])
-        options.add_argument("--disable-blink-features=AutomationControlled")
         if with_profile:
             udd = self.var_user_data_dir.get().strip()
             prof = self.var_profile_dir.get().strip() or "Default"
@@ -346,7 +397,7 @@ class PixivDownloaderApp(ctk.CTk):
             ua = "Mozilla/5.0"
         for c in driver.get_cookies():
             dom = c.get("domain", "")
-            if ".pixiv.net" in dom or dom == "pixiv.net":
+            if dom.lstrip(".").lower() in {"pixiv.net", "www.pixiv.net", "accounts.pixiv.net"}:
                 try:
                     sess.cookies.set(c["name"], c["value"], domain=dom)
                 except Exception:
@@ -361,12 +412,15 @@ class PixivDownloaderApp(ctk.CTk):
 
     def automated_login(self, driver, username, password) -> bool:
         self.log("尝试账号密码自动登录...")
-        for url in ["https://accounts.pixiv.net/login", "https://www.pixiv.net/login"]:
-            try:
-                driver.get(url)
-                break
-            except Exception:
-                continue
+        driver.get("https://accounts.pixiv.net/login")
+
+        def login_origin_ok():
+            page = urlsplit(driver.current_url)
+            return page.scheme == "https" and page.netloc == "accounts.pixiv.net"
+
+        if not login_origin_ok():
+            self.log("登录页未留在 Pixiv 官方登录域名，已停止。")
+            return False
 
         wait = WebDriverWait(driver, 30)
         # 账号
@@ -374,7 +428,9 @@ class PixivDownloaderApp(ctk.CTk):
                     "input[type='email']"]:
             try:
                 el = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, sel)))
-                el.clear();
+                if not login_origin_ok():
+                    return False
+                el.clear()
                 el.send_keys(username)
                 break
             except Exception:
@@ -387,7 +443,9 @@ class PixivDownloaderApp(ctk.CTk):
         for sel in ["input[autocomplete*='current-password']", "input[name='password']", "input[type='password']"]:
             try:
                 elp = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, sel)))
-                elp.clear();
+                if not login_origin_ok():
+                    return False
+                elp.clear()
                 elp.send_keys(password)
                 try:
                     elp.submit()
@@ -408,7 +466,9 @@ class PixivDownloaderApp(ctk.CTk):
             pass
 
         try:
-            WebDriverWait(driver, 35).until(lambda d: "pixiv.net" in d.current_url and "/login" not in d.current_url)
+            WebDriverWait(driver, 35).until(lambda d: urlsplit(d.current_url).scheme == "https"
+                and urlsplit(d.current_url).netloc == "www.pixiv.net"
+                and not urlsplit(d.current_url).path.startswith("/login"))
             self.log("账号密码登录成功。")
             return True
         except TimeoutException:
@@ -533,33 +593,41 @@ class PixivDownloaderApp(ctk.CTk):
                 if not pages:
                     self.log(f"[跳过] {illust_id}（未取到页面或为 ugoira）")
                     continue
+                saved = 0
                 for idx, url in enumerate(pages, start=1):
-                    ext = os.path.splitext(url.split("?")[0])[-1] or ".jpg"
+                    ext = image_extension(url)
+                    if not ext or self.stop_event.is_set():
+                        continue
                     suffix = "" if len(pages) == 1 else f"_p{idx:02d}"
                     filename = f"{title}_{illust_id}{suffix}{ext}"
                     out_path = os.path.join(save_dir, filename)
                     ok = self.download_file(self.sess, url, out_path)
                     if ok:
+                        saved += 1
                         self.log(f"  -> 已保存：{out_path}")
                     else:
-                        self.log(f"  -> 下载失败：{url}")
-                done += 1
+                        self.log(f"  -> 下载失败：作品 {illust_id} 第 {idx} 页")
+                if saved == len(pages):
+                    done += 1
             self.log(f"完成：共下载 {done} 个作品。")
 
         except Exception as e:
-            self.log(f"[异常] {e}")
-            self.log(traceback.format_exc())
+            self.log(f"[异常] {type(e).__name__}。请检查输入、网络与输出目录。")
+        finally:
+            if self.sess is not None:
+                self.sess.close()
+                self.sess = None
 
     def on_closing(self):
-        if self.thread and self.thread.is_alive():
-            self.stop_event.set()
-            self.thread.join(timeout=5)
+        self.stop_event.set()
         self.destroy()
 
 
 if __name__ == "__main__":
     app = PixivDownloaderApp()
     app.protocol("WM_DELETE_WINDOW", app.on_closing)
+    if "--smoke-test" in sys.argv:
+        app.after(500, app.destroy)
     app.mainloop()
 
 
